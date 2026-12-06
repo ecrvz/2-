@@ -9,14 +9,18 @@
     chatTitle:  '#main header span[title], #main header [data-testid="conversation-info-header-chat-title"], #main header span[dir="auto"]',
     row:        '#main div[data-id], #main div[role="row"]',
     text:       'span.selectable-text, [data-testid="selectable-text"], div.copyable-text',
-    videoMark:  '[data-icon="media-play"], [data-icon="msg-video"], [data-icon="video-pip"]',
-    close:      '[aria-label="Close"], [aria-label="إغلاق"], [data-icon="x-viewer"], [data-icon="x"], [data-testid="media-viewer-close"], [data-icon="close"]',
+    videoMark:  '[data-icon*="play"], [data-icon*="video"]',
+    close:      '[aria-label="Close"], [aria-label="إغلاق"], [data-testid="media-viewer-close"], [data-icon="x-viewer"]',
   };
 
   const post = (o) => { try { AndroidBridge.postMessage(JSON.stringify(o)); } catch (e) {} };
   const norm = (s) => (s || '').normalize('NFKC').toLowerCase()
     .replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي')
     .replace(/[\u064B-\u065F\u0640]/g, '').replace(/\s+/g, ' ').trim();
+  const toLatinDigits = (s) => (s || '')
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0));
+
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const waitFor = async (fn, ms = 6000, step = 150) => {
     const t0 = Date.now();
@@ -160,21 +164,27 @@
     if (!pending) pending = setTimeout(() => { pending = 0; tick(); }, 250);
   }).observe(document.documentElement, { childList: true, subtree: true });
 
+  function isVisible(el) {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+  }
+
   function clickableTarget(el) {
     if (!el) return el;
     return el.closest('[role="button"], button, a, div[tabindex="0"], div[tabindex="-1"]') || el;
   }
 
-  function fireClick(el) {
-    const btn = clickableTarget(el);
-    const targets = btn === el ? [el] : [el, btn];
-    for (const target of targets) {
-      target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
-      target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-      target.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true }));
-      target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
-      target.click();
-    }
+  function singleClick(el) {
+    const target = clickableTarget(el);
+    if (!target) return;
+    target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+    target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    target.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true }));
+    target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+    target.click();
   }
 
   function findChatElement(title) {
@@ -207,7 +217,7 @@
       manualShowSide = false;
       applyLayout();
       const direct = findChatElement(title);
-      if (direct) { fireClick(direct); return; }
+      if (direct) { singleClick(direct); return; }
 
       const box = await waitFor(() => getSafeSideSearchBox(), 4000);
       if (!box) { manualShowSide = true; applyLayout(); throw new Error('اضغطي على القروب من القائمة الجانبية الظاهرة على اليمين'); }
@@ -222,87 +232,169 @@
       const hit = await waitFor(() => findChatElement(title), 5000);
       await clearSideSearch();
       if (!hit) { manualShowSide = true; applyLayout(); throw new Error('اختاري القروب من القائمة الجانبية'); }
-      fireClick(hit);
+      singleClick(hit);
     } catch (e) {
       post({ t: 'error', msg: String(e.message || e) });
     }
   }
 
-  const isViewerImg = (el) => {
-    if (!el || el.closest('#main') || el.closest('#side')) return false;
-    const r = el.getBoundingClientRect();
-    return r.width >= 150 && r.height >= 150;
-  };
+  /** يلتقط أكبر صورة أو Canvas ظاهر في عارض الوسائط (يدعم blob: و data: و https: و canvas) */
+  function findViewerImage() {
+    let best = null;
+    let bestArea = 0;
+    const nodes = document.querySelectorAll('img, canvas');
+    for (const el of nodes) {
+      if (el.closest('#main') || el.closest('#side')) continue;
+      if (!isVisible(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 160 || r.height < 160) continue;
+      if (r.bottom <= 0 || r.right <= 0 || r.top >= innerHeight || r.left >= innerWidth) continue;
 
-  const getViewerVideos = () => {
+      if (el.tagName === 'IMG') {
+        const src = el.currentSrc || el.src || '';
+        if (!src || !el.complete || el.naturalWidth < 80) continue;
+      } else if (el.tagName === 'CANVAS') {
+        if (el.width < 80 || el.height < 80) continue;
+      }
+
+      const area = r.width * r.height;
+      if (area > bestArea) {
+        bestArea = area;
+        best = el;
+      }
+    }
+    return best;
+  }
+
+  function getMediaSig(el) {
+    if (!el) return '';
+    if (el.tagName === 'CANVAS') {
+      try {
+        const d = el.toDataURL('image/jpeg', 0.4);
+        return 'canvas:' + d.length + ':' + d.slice(-120);
+      } catch (_) {
+        return 'canvas:' + el.width + 'x' + el.height;
+      }
+    }
+    const src = el.currentSrc || el.src || '';
+    return 'img:' + src.length + ':' + src.slice(0, 70) + ':' + src.slice(-70);
+  }
+
+  async function extractImageBlob(el) {
+    if (!el) throw new Error('تعذر قراءة الصورة من العارض');
+    if (el.tagName === 'CANVAS') {
+      const b = await new Promise((res) => el.toBlob(res, 'image/jpeg', 0.92));
+      if (b) return b;
+      throw new Error('تعذر استخراج الصورة من Canvas');
+    }
+    const src = el.currentSrc || el.src || '';
+    if (src.startsWith('blob:') || src.startsWith('data:')) {
+      try {
+        const b = await (await fetch(src)).blob();
+        if (b && b.size > 200) return b;
+      } catch (_) {}
+    }
+    const w = el.naturalWidth || Math.round(el.getBoundingClientRect().width);
+    const h = el.naturalHeight || Math.round(el.getBoundingClientRect().height);
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    c.getContext('2d').drawImage(el, 0, 0, w, h);
+    const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.92));
+    if (blob && blob.size > 200) return blob;
+    return await (await fetch(src)).blob();
+  }
+
+  function getViewerVideos() {
     const vids = [...document.querySelectorAll('video')].filter((v) => !v.closest('#main') && !v.closest('#side'));
     return vids.map((v) => {
       const s = v.currentSrc || v.src || v.querySelector('source[src]')?.getAttribute('src') || '';
       return { el: v, src: s };
-    }).filter((x) => x.src.startsWith('blob:') || x.src.startsWith('http'));
-  };
+    }).filter((x) => x.src.startsWith('blob:') || x.src.startsWith('http') || x.src.startsWith('data:'));
+  }
 
-  const hasOpenViewer = () => {
-    const closeBtn = [...document.querySelectorAll(SEL.close)].find((el) => !el.closest('#main') && !el.closest('#side'));
-    if (closeBtn) return true;
+  /** يقرأ عدّاد واتساب الظاهر أسفل الصورة مثل "1 من 42" أو "1 of 42" */
+  function readViewerCounter() {
+    for (const el of document.querySelectorAll('span, div')) {
+      if (el.children.length > 0) continue;
+      if (el.closest('#main') || el.closest('#side')) continue;
+      if (!isVisible(el)) continue;
+      const t = toLatinDigits((el.textContent || '').trim());
+      const m = /^(\d{1,3})\s*(?:من|of|\/)\s*(\d{1,3})$/i.exec(t);
+      if (m) {
+        return { current: parseInt(m[1], 10), total: parseInt(m[2], 10) };
+      }
+    }
+    return null;
+  }
+
+  function findVisibleCloseButton() {
+    for (const sel of [SEL.close, '[data-icon="x"]']) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (el.closest('#main') || el.closest('#side')) continue;
+        if (!isVisible(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.top < 140) return el;
+      }
+    }
+    return null;
+  }
+
+  function hasOpenViewer() {
+    if (findViewerImage() !== null) return true;
     if (getViewerVideos().length > 0) return true;
-    return [...document.querySelectorAll('img[src^="blob:"]')].some(isViewerImg);
-  };
+    return findVisibleCloseButton() !== null;
+  }
 
   async function closeViewerIfOpen() {
     if (!hasOpenViewer()) return;
-    const b = [...document.querySelectorAll(SEL.close)].find((el) => !el.closest('#main') && !el.closest('#side'));
-    if (b) fireClick(b);
+    const b = findVisibleCloseButton();
+    if (b) singleClick(b);
     else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }));
-    await waitFor(() => !hasOpenViewer(), 3000, 100);
-    await sleep(220);
+    await waitFor(() => !hasOpenViewer(), 2500, 100);
+    await sleep(200);
   }
 
-  async function grabMedia(item, seenSrcs) {
+  async function grabMedia(item, seenSigs) {
     await closeViewerIfOpen();
-    fireClick(item.target);
+    singleClick(item.target);
 
     if (item.k === 'video') {
       const found = await waitFor(() => {
         const list = getViewerVideos();
-        return list.find((x) => !seenSrcs.has(x.src)) || list[0] || null;
+        return list.find((x) => !seenSigs.has(x.src)) || list[0] || null;
       }, 45000, 250);
       if (!found) throw new Error('تعذر فتح الفيديو في عارض الوسائط');
       await sleep(500);
-      seenSrcs.add(found.src);
+      seenSigs.add(found.src);
       const blob = await (await fetch(found.src)).blob();
       await closeViewerIfOpen();
       return blob;
     }
 
-    const sel = 'img[src^="blob:"]';
     let el = await waitFor(() => {
-      const candidates = [...document.querySelectorAll(sel)].filter((e) => !item.row.contains(e) && isViewerImg(e));
-      return candidates.find((e) => !seenSrcs.has(e.currentSrc || e.src));
-    }, 8000, 180);
+      const v = findViewerImage();
+      if (!v) return null;
+      const sig = getMediaSig(v);
+      return !seenSigs.has(sig) ? v : null;
+    }, 8000, 150);
 
-    if (!el) el = await waitFor(() => [...document.querySelectorAll(sel)].find((e) => !item.row.contains(e) && isViewerImg(e)), 4000, 180);
+    if (!el) el = await waitFor(() => findViewerImage(), 3000, 150);
     if (!el) throw new Error('تعذر فتح عارض الوسائط');
 
-    await sleep(650);
-    const fresh = [...document.querySelectorAll(sel)]
-      .filter((e) => !item.row.contains(e) && isViewerImg(e) && !seenSrcs.has(e.currentSrc || e.src))
-      .sort((a, b) => b.naturalWidth - a.naturalWidth);
-    if (fresh.length > 0) el = fresh[0];
+    await sleep(550);
+    el = findViewerImage() || el;
+    seenSigs.add(getMediaSig(el));
 
-    const finalSrc = el.currentSrc || el.src;
-    if (finalSrc) seenSrcs.add(finalSrc);
-    if (item.target.src) seenSrcs.add(item.target.src);
-
-    const blob = await (await fetch(finalSrc)).blob();
+    const blob = await extractImageBlob(el);
     await closeViewerIfOpen();
     return blob;
   }
 
   async function upload(blob, idx) {
     const id = 'f' + Date.now() + '_' + idx;
-    const ext = ({ 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'video/mp4': 'mp4' })[blob.type] || '';
-    post({ t: 'file', id, mime: blob.type, ext });
+    const ext = ({ 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'video/mp4': 'mp4' })[blob.type] || 'jpg';
+    post({ t: 'file', id, mime: blob.type || 'image/jpeg', ext });
     const CH = 384 * 1024;
     for (let off = 0; off < blob.size; off += CH) {
       const b64 = await new Promise((res, rej) => {
@@ -316,10 +408,6 @@
     post({ t: 'fileEnd', id });
   }
 
-  const toLatinDigits = (s) => s
-    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
-    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0));
-
   function albumExtraCount(row) {
     for (const el of row.querySelectorAll('span, div')) {
       if (el.children.length) continue;
@@ -330,73 +418,117 @@
     return 0;
   }
 
-  function clickViewerNavButton(direction) {
-    const selectors = direction === 'next'
-      ? ['[aria-label="Next"]', '[aria-label="التالي"]', '[data-icon="chevron-right"]', '[data-icon="chevron-left"]']
-      : ['[aria-label="Previous"]', '[aria-label="السابق"]'];
-    for (const s of selectors) {
-      const btn = [...document.querySelectorAll(s)].find((el) => !el.closest('#main') && !el.closest('#side'));
-      if (btn) {
-        fireClick(btn);
+  /** يبحث عن زر السهم الأيسر (<) أو الأيمن (>) الظاهر على جانبي العارض */
+  function clickSideArrow(side) {
+    const midY = innerHeight / 2;
+    const btns = [...document.querySelectorAll('[role="button"], button, span[data-icon*="chevron"], span[data-icon*="arrow"]')]
+      .map((el) => clickableTarget(el))
+      .filter((el, idx, arr) => el && arr.indexOf(el) === idx && !el.closest('#main') && !el.closest('#side') && isVisible(el));
+
+    for (const b of btns) {
+      const r = b.getBoundingClientRect();
+      if (r.width > 120 || r.height > 120) continue;
+      if (Math.abs((r.top + r.height / 2) - midY) > innerHeight * 0.28) continue;
+      if (side === 'left' && r.left < innerWidth * 0.25) {
+        singleClick(b);
+        return true;
+      }
+      if (side === 'right' && r.right > innerWidth * 0.75) {
+        singleClick(b);
         return true;
       }
     }
     return false;
   }
 
-  const ARROW = { ArrowRight: 39, ArrowLeft: 37 };
-  function pressArrow(key) {
-    const target = document.activeElement || document.body;
-    target.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, keyCode: ARROW[key], which: ARROW[key], bubbles: true, cancelable: true }));
+  function triggerNav(mode) {
+    if (mode === 'left') {
+      if (!clickSideArrow('left')) {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37, which: 37, bubbles: true }));
+      }
+    } else {
+      if (!clickSideArrow('right')) {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39, which: 39, bubbles: true }));
+      }
+    }
   }
 
-  async function grabAlbum(item, seenSrcs, startCount, grandTotal, onEachBlob) {
+  async function grabAlbum(item, seenSigs, startCount, grandTotal, onEachBlob) {
     await closeViewerIfOpen();
-    fireClick(item.target);
-    const sel = 'img[src^="blob:"]';
-    const bigImgs = () => [...document.querySelectorAll(sel)].filter((e) => !item.row.contains(e) && isViewerImg(e));
-    const unseen = () => bigImgs().filter((e) => !seenSrcs.has(e.currentSrc || e.src));
-    const fresh = (ms) => waitFor(() => unseen()[0], ms, 160);
+    singleClick(item.target);
+
+    let firstEl = await waitFor(() => {
+      const v = findViewerImage();
+      if (!v) return null;
+      return !seenSigs.has(getMediaSig(v)) ? v : null;
+    }, 8000, 150);
+
+    if (!firstEl) firstEl = await waitFor(() => findViewerImage(), 3000, 150);
+    if (!firstEl) throw new Error('تعذر فتح عارض الوسائط');
 
     let capturedCount = 0;
+    let effectiveTotal = grandTotal;
+
     const captureCurrent = async () => {
       await sleep(500);
-      const cand = unseen().sort((a, b) => b.naturalWidth - a.naturalWidth);
-      if (!cand.length) return false;
-      const src = cand[0].currentSrc || cand[0].src;
-      bigImgs().forEach((e) => seenSrcs.add(e.currentSrc || e.src));
+      const curEl = findViewerImage();
+      if (!curEl) return false;
+      const sig = getMediaSig(curEl);
+      if (seenSigs.has(sig)) return false;
+      seenSigs.add(sig);
+
+      const counter = readViewerCounter();
+      if (counter && counter.total > effectiveTotal) {
+        effectiveTotal = counter.total;
+      }
       capturedCount++;
-      post({ t: 'progress', msg: `نقل الوسائط ${startCount + capturedCount}/${grandTotal}` });
-      const blob = await (await fetch(src)).blob();
+      post({ t: 'progress', msg: `نقل الوسائط ${startCount + capturedCount}/${effectiveTotal}` });
+      const blob = await extractImageBlob(curEl);
       await onEachBlob(blob);
       return true;
     };
 
-    if (!(await fresh(8000))) throw new Error('تعذر فتح عارض الوسائط');
     await captureCurrent();
 
-    let dir = null;
-    for (let n = 0; n < item.extra; n++) {
-      let got = false;
-      // 1) جرّب أزرار التنقل الحقيقية في العارض أو أسهم لوحة المفاتيح
-      const modes = dir ? [dir] : ['btn_next', 'ArrowRight', 'ArrowLeft'];
+    const counter0 = readViewerCounter();
+    const targetSteps = counter0 ? Math.max(item.extra, counter0.total - counter0.current) : item.extra;
+
+    let forwardMode = null;
+    for (let step = 0; step < targetSteps; step++) {
+      const prevCounter = readViewerCounter();
+      const modes = forwardMode ? [forwardMode] : ['left', 'right'];
+      let moved = false;
+
       for (const mode of modes) {
-        const tries = (dir || mode !== 'ArrowLeft') ? 1 : 3;
-        for (let k = 0; k < tries && !got; k++) {
-          if (mode === 'btn_next') {
-            if (!clickViewerNavButton('next')) break;
+        triggerNav(mode);
+        const changed = await waitFor(() => {
+          const v = findViewerImage();
+          if (!v) return null;
+          return !seenSigs.has(getMediaSig(v)) ? v : null;
+        }, 2000, 140);
+
+        if (changed) {
+          const nowCounter = readViewerCounter();
+          if (prevCounter && nowCounter && nowCounter.current < prevCounter.current) {
+            const opp = mode === 'left' ? 'right' : 'left';
+            triggerNav(opp);
+            await sleep(400);
+            triggerNav(opp);
+            await waitFor(() => {
+              const v = findViewerImage();
+              return v && !seenSigs.has(getMediaSig(v)) ? v : null;
+            }, 2000, 140);
+            forwardMode = opp;
           } else {
-            pressArrow(mode);
+            forwardMode = mode;
           }
-          if (await fresh(1800)) {
-            got = await captureCurrent();
-            if (got) dir = mode;
-          }
+          moved = await captureCurrent();
+          if (moved) break;
         }
-        if (got) break;
       }
-      if (!got) break;
+      if (!moved) break;
     }
+
     await closeViewerIfOpen();
     return capturedCount;
   }
@@ -415,17 +547,20 @@
         const tx = [...row.querySelectorAll(SEL.text)].map((e) => e.innerText.trim()).filter(Boolean).join('\n');
         if (tx) texts.push(tx);
 
-        // التقاط الفيديوهات والصور معاً حتى لو اجتمعا في نفس الرسالة أو في رسائل منفصلة
         const videoCovers = new Set();
-        const vidMarks = [...row.querySelectorAll(SEL.videoMark)];
+        const vidMarks = [...row.querySelectorAll(SEL.videoMark)]
+          .filter((vm) => !vm.closest('[data-icon*="audio"], [data-icon*="ptt"]'));
         for (const vm of vidMarks) {
           const tile = clickableTarget(vm);
           tile.querySelectorAll('img').forEach((im) => videoCovers.add(im));
           media.push({ target: tile, row, k: 'video', extra: 0 });
         }
 
-        const imgs = [...row.querySelectorAll('img[src^="blob:"]')]
-          .filter((i) => i.naturalWidth >= 90 && !videoCovers.has(i));
+        const imgs = [...row.querySelectorAll('img')]
+          .filter((i) => {
+            const s = i.currentSrc || i.src || '';
+            return (s.startsWith('blob:') || s.startsWith('data:')) && i.naturalWidth >= 90 && !videoCovers.has(i);
+          });
         const extra = albumExtraCount(row);
         imgs.forEach((img, idx) => {
           media.push({
@@ -437,19 +572,23 @@
         });
       }
 
+      if (!media.length) {
+        throw new Error('لم يتم العثور على صور أو فيديوهات في الرسائل المحددة');
+      }
+
       const grandTotal = media.reduce((acc, m) => acc + 1 + (m.extra || 0), 0);
       post({ t: 'begin' });
-      const seenSrcs = new Set();
+      const seenSigs = new Set();
       let uploaded = 0;
 
       for (let i = 0; i < media.length; i++) {
         if (media[i].extra > 0) {
-          await grabAlbum(media[i], seenSrcs, uploaded, grandTotal, async (b) => {
+          await grabAlbum(media[i], seenSigs, uploaded, grandTotal, async (b) => {
             await upload(b, uploaded++);
           });
         } else {
           post({ t: 'progress', msg: `نقل الوسائط ${uploaded + 1}/${grandTotal}` });
-          const b = await grabMedia(media[i], seenSrcs);
+          const b = await grabMedia(media[i], seenSigs);
           await upload(b, uploaded++);
         }
       }
