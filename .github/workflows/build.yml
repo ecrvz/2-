@@ -1,0 +1,292 @@
+name: Build StoreAutoPost APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Project
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build Hybrid Cloud + Local llama.cpp APK
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "cmake;3.22.1" > /dev/null || true
+
+          SETTINGS_FILE=$(find . \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1)
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "ERROR: Could not find settings.gradle"
+            exit 1
+          fi
+          PROJ_DIR=$(dirname "$SETTINGS_FILE")
+          cd "$PROJ_DIR"
+
+          find . -name "Formatter.kt" -delete
+
+          python3 -c '
+          import pathlib
+
+          for p in pathlib.Path(".").rglob("*"):
+              if p.suffix in {".kt", ".kts", ".xml", ".cpp", ".js"} and p.is_file():
+                  txt = p.read_text(encoding="utf-8", errors="ignore").replace("\u00a0", " ")
+                  p.write_text(txt, encoding="utf-8")
+
+          for cat in pathlib.Path("app/src/main").rglob("Category.kt"):
+              t = cat.read_text(encoding="utf-8")
+              if "@Serializable" not in t:
+                  t = t.replace("package com.store.autopost.core", "package com.store.autopost.core\n\nimport kotlinx.serialization.Serializable")
+                  t = t.replace("enum class Category", "@Serializable\nenum class Category")
+                  cat.write_text(t, encoding="utf-8")
+
+          for mgr in pathlib.Path("app/src/main").rglob("AutoSendAndHistoryManager.kt"):
+              t = mgr.read_text(encoding="utf-8")
+              t = t.replace("file?.readText()", "file!!.readText()")
+              t = t.replace("file.readText()", "file!!.readText()")
+              mgr.write_text(t, encoding="utf-8")
+
+          for hf in pathlib.Path("app/src/main").rglob("HybridFormatter.kt"):
+              t = hf.read_text(encoding="utf-8")
+              t = t.replace("extractor.extract(", "extractor?.extract(")
+              hf.write_text(t, encoding="utf-8")
+          '
+
+          if [ ! -f "app/src/main/cpp/llama.cpp/CMakeLists.txt" ]; then
+            rm -rf app/src/main/cpp/llama.cpp
+            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+          fi
+
+          cat << 'EOF' > app/src/main/cpp/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22.1)
+          project(storeai LANGUAGES C CXX)
+
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+          set(BUILD_SHARED_LIBS OFF)
+
+          set(LLAMA_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_SERVER   OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_TOOLS    OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_COMMON   OFF CACHE BOOL "" FORCE)
+
+          add_subdirectory(llama.cpp ${CMAKE_BINARY_DIR}/llama)
+
+          add_library(storeai SHARED llama_jni.cpp)
+          target_include_directories(storeai PRIVATE
+              llama.cpp/include
+              llama.cpp/ggml/include
+          )
+          target_link_libraries(storeai PRIVATE llama ggml android log)
+          EOF
+
+          cat << 'EOF' > app/src/main/cpp/llama_jni.cpp
+          #include <jni.h>
+          #include <android/log.h>
+          #include <algorithm>
+          #include <atomic>
+          #include <mutex>
+          #include <string>
+          #include <vector>
+
+          #include "llama.h"
+
+          #define TAG "StoreAI"
+          #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+
+          namespace {
+          struct Engine {
+              llama_model*   model = nullptr;
+              llama_context* ctx   = nullptr;
+              int n_batch = 512;
+              int n_ctx   = 2048;
+          } g;
+          std::mutex g_mu;
+          std::atomic<bool> g_cancel{false};
+          bool g_backend = false;
+
+          std::string bytes_to_str(JNIEnv* env, jbyteArray a) {
+              if (!a) return {};
+              jsize n = env->GetArrayLength(a);
+              std::string s(n, '\0');
+              env->GetByteArrayRegion(a, 0, n, reinterpret_cast<jbyte*>(s.data()));
+              return s;
+          }
+
+          jbyteArray str_to_bytes(JNIEnv* env, const std::string& s) {
+              jbyteArray a = env->NewByteArray((jsize)s.size());
+              env->SetByteArrayRegion(a, 0, (jsize)s.size(), reinterpret_cast<const jbyte*>(s.data()));
+              return a;
+          }
+
+          size_t utf8_safe_len(const std::string& s) {
+              size_t n = s.size();
+              for (size_t k = 1; k <= 4 && k <= n; ++k) {
+                  unsigned char c = (unsigned char)s[n - k];
+                  if ((c & 0xC0) == 0x80) continue;
+                  size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+                  return k >= need ? n : n - k;
+              }
+              return n;
+          }
+
+          void free_locked() {
+              if (g.ctx)   { llama_free(g.ctx);        g.ctx   = nullptr; }
+              if (g.model) { llama_model_free(g.model); g.model = nullptr; }
+          }
+          }
+
+          extern "C" {
+
+          JNIEXPORT jboolean JNICALL
+          Java_com_store_autopost_ai_NativeLlama_nativeLoad(JNIEnv* env, jobject, jbyteArray jModel, jbyteArray,
+                                                            jint nCtx, jint nThreads) {
+              std::lock_guard<std::mutex> lk(g_mu);
+              free_locked();
+              if (!g_backend) { llama_backend_init(); g_backend = true; }
+
+              std::string modelPath = bytes_to_str(env, jModel);
+              llama_model_params mp = llama_model_default_params();
+              mp.n_gpu_layers = 0;
+              g.model = llama_model_load_from_file(modelPath.c_str(), mp);
+              if (!g.model) return JNI_FALSE;
+
+              g.n_ctx = nCtx > 0 ? nCtx : 2048;
+              llama_context_params cp = llama_context_default_params();
+              cp.n_ctx = g.n_ctx;
+              cp.n_batch = g.n_batch;
+              cp.n_ubatch = g.n_batch;
+              cp.n_threads = nThreads;
+              cp.n_threads_batch = nThreads;
+              g.ctx = llama_init_from_model(g.model, cp);
+              if (!g.ctx) { free_locked(); return JNI_FALSE; }
+              return JNI_TRUE;
+          }
+
+          JNIEXPORT void JNICALL Java_com_store_autopost_ai_NativeLlama_nativeUnload(JNIEnv*, jobject) {
+              std::lock_guard<std::mutex> lk(g_mu);
+              free_locked();
+          }
+
+          JNIEXPORT void JNICALL Java_com_store_autopost_ai_NativeLlama_nativeCancel(JNIEnv*, jobject) {
+              g_cancel = true;
+          }
+
+          JNIEXPORT jbyteArray JNICALL
+          Java_com_store_autopost_ai_NativeLlama_nativeGenerate(JNIEnv* env, jobject, jbyteArray jPrompt, jobjectArray,
+                                                                jintArray, jintArray, jint maxTokens, jfloat temp,
+                                                                jbyteArray jGrammar, jobject sink) {
+              std::lock_guard<std::mutex> lk(g_mu);
+              g_cancel = false;
+              if (!g.ctx || !g.model) return str_to_bytes(env, "");
+
+              const std::string prompt  = bytes_to_str(env, jPrompt);
+              const std::string grammar = bytes_to_str(env, jGrammar);
+              llama_memory_clear(llama_get_memory(g.ctx), true);
+
+              const llama_vocab* vocab = llama_model_get_vocab(g.model);
+              int n_tok = -llama_tokenize(vocab, prompt.c_str(), (int32_t)prompt.size(), nullptr, 0, true, true);
+              if (n_tok <= 0) return str_to_bytes(env, "");
+              std::vector<llama_token> tokens(n_tok);
+              if (llama_tokenize(vocab, prompt.c_str(), (int32_t)prompt.size(), tokens.data(), (int32_t)tokens.size(), true, true) < 0) {
+                  return str_to_bytes(env, "");
+              }
+
+              for (int i = 0; i < (int)tokens.size(); i += g.n_batch) {
+                  int n_eval = std::min((int)tokens.size() - i, g.n_batch);
+                  llama_batch b = llama_batch_get_one(tokens.data() + i, n_eval);
+                  if (llama_decode(g.ctx, b) != 0) return str_to_bytes(env, "");
+              }
+
+              llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+              if (!grammar.empty()) {
+                  llama_sampler_chain_add(smpl, llama_sampler_init_grammar(vocab, grammar.c_str(), "root"));
+              }
+              if (temp <= 0.f) {
+                  llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+              } else {
+                  llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
+                  llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.9f, 1));
+                  llama_sampler_chain_add(smpl, llama_sampler_init_temp(temp));
+                  llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+              }
+
+              jmethodID mid = nullptr;
+              if (sink) {
+                  jclass sc = env->FindClass("com/store/autopost/ai/NativeLlama$TokenSink");
+                  mid = env->GetMethodID(sc, "onToken", "([B)V");
+              }
+
+              std::string out, pending;
+              const int budget = std::min<int>(maxTokens, g.n_ctx - (int)tokens.size() - 4);
+              for (int i = 0; i < budget && !g_cancel; ++i) {
+                  llama_token tok = llama_sampler_sample(smpl, g.ctx, -1);
+                  if (llama_vocab_is_eog(vocab, tok)) break;
+
+                  char piece[256];
+                  int n = llama_token_to_piece(vocab, tok, piece, sizeof(piece), 0, true);
+                  if (n > 0) pending.append(piece, n);
+                  size_t k = utf8_safe_len(pending);
+                  if (k > 0) {
+                      std::string part = pending.substr(0, k);
+                      pending.erase(0, k);
+                      out += part;
+                      if (sink && mid) {
+                          jbyteArray ba = str_to_bytes(env, part);
+                          env->CallVoidMethod(sink, mid, ba);
+                          env->DeleteLocalRef(ba);
+                      }
+                  }
+
+                  llama_batch b = llama_batch_get_one(&tok, 1);
+                  if (llama_decode(g.ctx, b) != 0) break;
+              }
+              llama_sampler_free(smpl);
+              return str_to_bytes(env, out);
+          }
+          }
+          EOF
+
+          BUILD_FAILED=0
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --no-daemon > build_log.txt 2>&1 || BUILD_FAILED=1
+          else
+            gradle assembleDebug --no-daemon > build_log.txt 2>&1 || BUILD_FAILED=1
+          fi
+
+          if [ "$BUILD_FAILED" -eq 1 ]; then
+            echo "================ DIRECT ERROR SUMMARY ================"
+            grep -E "^e: |error:|FAILURE:|What went wrong:" -A 3 build_log.txt || tail -n 50 build_log.txt
+            echo "======================================================"
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/dist_apk"
+          find . -path "*/build/outputs/apk/*" -name "*.apk" -exec cp -v {} "$GITHUB_WORKSPACE/dist_apk/" \;
+          if [ -z "$(ls -A "$GITHUB_WORKSPACE/dist_apk")" ]; then
+            echo "ERROR: No APK generated!"
+            exit 1
+          fi
+
+      - name: Upload Ready APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: StoreAutoPost-APK
+          path: dist_apk/*.apk
+          if-no-files-found: error
+          
